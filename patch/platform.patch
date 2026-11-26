@@ -1,0 +1,432 @@
+--- a/platform.py
++++ b/platform.py
+@@ -7,6 +7,7 @@
+ import html
+ import json
+ import logging
++import os
+ from pathlib import Path
+ import re
+ import time
+@@ -18,6 +19,8 @@
+     Audio,
+     BotCommand,
+     Document,
++    InlineKeyboardButton,
++    InlineKeyboardMarkup,
+     InputFile,
+     KeyboardButton,
+     PhotoSize,
+@@ -93,10 +96,9 @@
+     "新对话": "/new",
+     "状态": "/daemon status",
+     "压缩": "/compact",
+-    "换模型": "/model list",
+ }
+ 
+-_MENU_LOCAL = frozenset({"用量", "帮助"})
++_MENU_LOCAL = frozenset({"用量", "帮助", "换模型"})
+ 
+ _MENU_STRIP_CHARS = frozenset("🆕📊🗜🔄📈❓⚙️🧮\ufe0f\u200b\u200c\u200d ")
+ 
+@@ -134,6 +136,191 @@
+     return str(n)
+ 
+ 
++# ------------------------------------------------------- 换模型 · 两级内联按钮
++_PICK_PREFIX = "mdl:"
++_PICK_PROVIDERS_PER_ROW = 2
++_PICK_MODELS_PER_ROW = 2
++_PICK_LABEL_MAX = 26
++_PICK_MENU_MAX = 64
++
++
++def _secret_provider_dirs() -> list[Path]:
++    """列出可能存在 providers 快照的目录，按可信度排序。"""
++    raw_candidates = []
++    for key, suffix in (
++        ("QWENPAW_SECRET_DIR", ""),
++        ("QWENPAW_WORKING_DIR", ".secret"),
++    ):
++        raw = os.environ.get(key)
++        if raw:
++            raw_candidates.append(Path(str(raw) + suffix))
++    try:
++        from qwenpaw.constant import SECRET_DIR
++
++        raw_candidates.append(Path(SECRET_DIR))
++    except Exception:  # noqa: BLE001
++        pass
++    raw_candidates.append(Path("/app/working.secret"))
++    seen = []
++    for root in raw_candidates:
++        providers = root / "providers"
++        if providers.is_dir() and providers not in seen:
++            seen.append(providers)
++    return seen
++
++
++def _read_json(path: Path):
++    try:
++        with path.open("r", encoding="utf-8") as handle:
++            data = json.load(handle)
++    except Exception:  # noqa: BLE001
++        return None
++    return data if isinstance(data, dict) else None
++
++
++def _snapshot_models(snapshot: dict) -> list[dict]:
++    """按 /model list 的口径取已配置的 chat 模型（含 extra_models）。"""
++    removed = set(snapshot.get("removed_model_ids") or [])
++    models, seen = [], set()
++    for key in ("models", "extra_models"):
++        for model in snapshot.get(key) or []:
++            if not isinstance(model, dict):
++                continue
++            model_id = model.get("id")
++            if not model_id or model_id in seen or model_id in removed:
++                continue
++            if (model.get("model_type") or "chat") != "chat":
++                continue
++            seen.add(model_id)
++            models.append(
++                {
++                    "id": str(model_id),
++                    "image": bool(model.get("supports_image")),
++                    "video": bool(model.get("supports_video")),
++                },
++            )
++    return models
++
++
++def load_provider_catalog() -> list[dict]:
++    """读盘组装 provider → 模型清单，读不到返回空列表。"""
++    for providers_dir in _secret_provider_dirs():
++        catalog = []
++        for kind in ("custom", "plugin", "builtin"):
++            for path in sorted((providers_dir / kind).glob("*.json")):
++                snapshot = _read_json(path)
++                if not snapshot or snapshot.get("enabled") is False:
++                    continue
++                if snapshot.get("require_api_key") and not snapshot.get("api_key"):
++                    continue
++                models = _snapshot_models(snapshot)
++                if not models:
++                    continue
++                provider_id = str(snapshot.get("id") or path.stem)
++                catalog.append(
++                    {
++                        "id": provider_id,
++                        "name": str(snapshot.get("name") or provider_id),
++                        "models": models,
++                    },
++                )
++        if catalog:
++            return catalog
++    return []
++
++
++def active_model_pair(workspace_dir) -> tuple[str, str]:
++    """从 workspace 的 agent.json 读当前 active_model。"""
++    if not workspace_dir:
++        return "", ""
++    snapshot = _read_json(Path(workspace_dir) / "agent.json") or {}
++    active = snapshot.get("active_model") or {}
++    if not isinstance(active, dict):
++        return "", ""
++    return str(active.get("provider_id") or ""), str(active.get("model") or "")
++
++
++def _short_label(text, limit: int = _PICK_LABEL_MAX) -> str:
++    text = str(text)
++    return text if len(text) <= limit else text[: limit - 1] + "…"
++
++
++def _provider_menu_text(catalog, active_pid: str, active_mid: str) -> str:
++    lines = ["⚙️ **模型配置**", ""]
++    if active_pid or active_mid:
++        name = next(
++            (item["name"] for item in catalog if item["id"] == active_pid),
++            active_pid,
++        )
++        lines += [f"当前模型：`{active_mid or '—'}`", f"Provider：{name or '—'}", ""]
++    else:
++        lines.append("当前还没设定 agent 默认模型")
++        lines.append("")
++    lines.append("选一个 Provider：")
++    return "\n".join(lines)
++
++
++def _provider_menu(catalog, active_pid: str, active_mid: str):
++    rows, row = [], []
++    for index, item in enumerate(catalog):
++        mark = "✓ " if item["id"] == active_pid else ""
++        label = f"{mark}{_short_label(item['name'], 20)} ({len(item['models'])})"
++        row.append(InlineKeyboardButton(label, callback_data=f"mdl:p:{index}"))
++        if len(row) == _PICK_PROVIDERS_PER_ROW:
++            rows.append(row)
++            row = []
++    if row:
++        rows.append(row)
++    rows.append([InlineKeyboardButton("✕ 取消", callback_data="mdl:x")])
++    return (
++        _provider_menu_text(catalog, active_pid, active_mid),
++        InlineKeyboardMarkup(rows),
++    )
++
++
++def _model_menu(catalog, index: int, active_pid: str, active_mid: str):
++    provider = catalog[index]
++    rows, row = [], []
++    for model_index, model in enumerate(provider["models"]):
++        mark = (
++            "✓ "
++            if provider["id"] == active_pid and model["id"] == active_mid
++            else ""
++        )
++        icons = ""
++        if model["image"]:
++            icons += " 🖼️"
++        if model["video"]:
++            icons += " 🎥"
++        label = f"{mark}{_short_label(model['id'])}{icons}"
++        row.append(
++            InlineKeyboardButton(
++                label,
++                callback_data=f"mdl:m:{index}:{model_index}",
++            ),
++        )
++        if len(row) == _PICK_MODELS_PER_ROW:
++            rows.append(row)
++            row = []
++    if row:
++        rows.append(row)
++    rows.append(
++        [
++            InlineKeyboardButton("◀️ Providers", callback_data="mdl:b"),
++            InlineKeyboardButton("✕ 取消", callback_data="mdl:x"),
++        ],
++    )
++    text = "\n".join(
++        [
++            f"⚙️ **{provider['name']}**",
++            "",
++            f"当前模型：`{active_mid or '—'}`",
++            f"共 {len(provider['models'])} 个可选模型，点一个就切：",
++        ],
++    )
++    return text, InlineKeyboardMarkup(rows)
++
++
+ async def _usage_text() -> str:
+     try:
+         from qwenpaw.token_usage.manager import get_token_usage_manager
+@@ -701,6 +888,7 @@
+         self._reconnect_delay = 2.0
+         self._seen_updates = OrderedDict()
+         self._cards = CardCache()
++        self._model_menus = OrderedDict()
+         self._card_handler = TelegramCardHandler(self)
+         self._staged_cards = {}
+         self._identity = None
+@@ -823,9 +1011,14 @@
+ 
+     async def _native_callback(self, update, context):
+         if not self._stopping and update.callback_query is not None:
+-            await self._card_handler.handle_callback_query(
+-                update.callback_query,
+-            )
++            query = update.callback_query
++            if (query.data or "").startswith(_PICK_PREFIX):
++                try:
++                    await self._model_callback(query)
++                except Exception:  # noqa: BLE001
++                    logger.warning("换模型回调处理失败", exc_info=True)
++                return
++            await self._card_handler.handle_callback_query(query)
+ 
+     async def _request_polling_reconnect(self, app, reason):
+         if self._stopping or self._reconnect_reason is not None:
+@@ -1123,12 +1316,182 @@
+         route = {"chat_id": meta["chat_id"], "is_group": bool(meta.get("is_group"))}
+         if meta.get("message_thread_id"):
+             route["message_thread_id"] = meta["message_thread_id"]
++        if label == "换模型":
++            await self._model_menu_reply(meta)
++            return
+         text = _MENU_HELP_TEXT if label == "帮助" else await _usage_text()
+         try:
+             await self._send_text(route, text)
+         except Exception:  # noqa: BLE001
+             logger.warning("菜单本地回复失败", exc_info=True)
+ 
++    # ----------------------------------------------------- 换模型：两级按钮
++    def _remember_menu(self, chat_id, message_id, catalog, active_pid, active_mid):
++        key = (str(chat_id), int(message_id))
++        self._model_menus[key] = {
++            "catalog": catalog,
++            "active_pid": active_pid,
++            "active_mid": active_mid,
++        }
++        self._model_menus.move_to_end(key)
++        while len(self._model_menus) > _PICK_MENU_MAX:
++            self._model_menus.popitem(last=False)
++
++    async def _send_menu(self, meta, text, markup):
++        route = {"chat_id": meta["chat_id"], "is_group": bool(meta.get("is_group"))}
++        if meta.get("message_thread_id"):
++            route["message_thread_id"] = meta["message_thread_id"]
++        kwargs = self._kwargs(route)
++        value = await self._effect(
++            self.bot.send_message(
++                **kwargs,
++                text=markdown_to_telegram_html(text),
++                parse_mode=ParseMode.HTML,
++                reply_markup=markup,
++            ),
++        )
++        return self._message_id(value)
++
++    async def _edit_menu(self, chat_id, message_id, text, markup):
++        try:
++            await self.bot.edit_message_text(
++                chat_id=int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id,
++                message_id=int(message_id),
++                text=markdown_to_telegram_html(text),
++                parse_mode=ParseMode.HTML,
++                reply_markup=markup,
++            )
++        except BadRequest as exc:
++            if "not modified" not in str(exc).lower():
++                logger.debug("菜单刷新失败：%s", exc)
++        except Exception:  # noqa: BLE001
++            logger.debug("菜单刷新失败", exc_info=True)
++
++    async def _model_menu_reply(self, meta):
++        catalog = await asyncio.get_running_loop().run_in_executor(
++            None,
++            load_provider_catalog,
++        )
++        if not catalog:
++            route = {
++                "chat_id": meta["chat_id"],
++                "is_group": bool(meta.get("is_group")),
++            }
++            if meta.get("message_thread_id"):
++                route["message_thread_id"] = meta["message_thread_id"]
++            await self._send_text(
++                route,
++                "⚠️ 读不到 provider 列表，先用 `/model list` 看文字版。",
++            )
++            return
++        active_pid, active_mid = active_model_pair(self.config.get("workspace_dir"))
++        text, markup = _provider_menu(catalog, active_pid, active_mid)
++        try:
++            message_id = await self._send_menu(meta, text, markup)
++        except Exception:  # noqa: BLE001
++            logger.warning("模型菜单发送失败", exc_info=True)
++            return
++        self._remember_menu(meta["chat_id"], message_id, catalog, active_pid, active_mid)
++
++    async def _model_callback(self, query):
++        data = query.data or ""
++        parts = data.split(":")
++        message = query.message
++        if message is None or len(parts) < 2:
++            await self._answer_callback(query, "菜单无效，重新点 🔄 换模型")
++            return
++        key = (str(message.chat.id), int(message.message_id))
++        state = self._model_menus.get(key)
++        if state is None:
++            await self._answer_callback(query, "菜单已过期，重新点 🔄 换模型")
++            return
++        catalog = state["catalog"]
++        active_pid, active_mid = state["active_pid"], state["active_mid"]
++        action = parts[1]
++        if action == "x":
++            await self._answer_callback(query, "已取消")
++            await self._edit_menu(
++                message.chat.id,
++                message.message_id,
++                "已取消。想换再点 🔄 换模型。",
++                None,
++            )
++            self._model_menus.pop(key, None)
++            return
++        if action == "b":
++            text, markup = _provider_menu(catalog, active_pid, active_mid)
++            await self._answer_callback(query, "")
++            await self._edit_menu(message.chat.id, message.message_id, text, markup)
++            return
++        if action == "p":
++            try:
++                index = int(parts[2])
++                provider = catalog[index]
++            except (IndexError, ValueError):
++                await self._answer_callback(query, "菜单已过期，重新点 🔄 换模型")
++                return
++            text, markup = _model_menu(catalog, index, active_pid, active_mid)
++            await self._answer_callback(query, provider["name"])
++            await self._edit_menu(message.chat.id, message.message_id, text, markup)
++            return
++        if action == "m":
++            try:
++                index = int(parts[2])
++                model_index = int(parts[3])
++                provider = catalog[index]
++                model = provider["models"][model_index]
++            except (IndexError, ValueError):
++                await self._answer_callback(query, "菜单已过期，重新点 🔄 换模型")
++                return
++            await self._answer_callback(query, "切换中…")
++            spec = f"{provider['id']}:{model['id']}"
++            await self._edit_menu(
++                message.chat.id,
++                message.message_id,
++                f"⏳ 正在切到 `{spec}`\n稍等，下方会回一条结果。",
++                None,
++            )
++            self._model_menus.pop(key, None)
++            await self._dispatch_model_switch(query, spec)
++            return
++        await self._answer_callback(query, "菜单已过期，重新点 🔄 换模型")
++
++    async def _dispatch_model_switch(self, query, spec):
++        """把选择喂回正常命令通道，复用 /model 的校验与落盘。"""
++        chat = query.message.chat
++        actor = query.from_user
++        sender = str(actor.id) if actor is not None else str(chat.id)
++        meta = {
++            "chat_id": str(chat.id),
++            "user_id": sender,
++            "is_group": chat.type != "private",
++            "username": (actor.username or actor.first_name) if actor else "",
++            "bot_mentioned": True,
++            "has_bot_command": True,
++        }
++        if getattr(query.message, "message_thread_id", None):
++            meta["message_thread_id"] = query.message.message_thread_id
++        value = {
++            "event_id": "menu:" + uuid.uuid4().hex,
++            "sender_id": sender,
++            "acl_sender_id": sender,
++            "user_id": sender,
++            "session_id": "telegram:" + str(chat.id),
++            "meta": meta,
++            "content_parts": [{"type": "text", "text": f"/model {spec}"}],
++        }
++        try:
++            await self.on_event(value)
++        except Exception:  # noqa: BLE001
++            logger.warning("模型切换派发失败", exc_info=True)
++
++    @staticmethod
++    async def _answer_callback(query, text):
++        try:
++            await query.answer(text=text or None, show_alert=False)
++        except Exception:  # noqa: BLE001
++            logger.debug("callback 回应失败", exc_info=True)
++
+     def _authorize_path(self, path):
+         if not any(
+             path.resolve().is_relative_to(root) for root in self._roots
